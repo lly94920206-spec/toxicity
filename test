@@ -1,0 +1,287 @@
+import os
+import torch
+import numpy as np
+import pandas as pd
+from pathlib import Path
+from datasets import load_from_disk
+from sklearn.model_selection import StratifiedGroupKFold
+from sklearn.metrics import roc_auc_score, accuracy_score
+from transformers import BertForSequenceClassification, Trainer, TrainingArguments
+from peft import LoraConfig, get_peft_model, TaskType
+from torch.utils.data import WeightedRandomSampler, DataLoader
+from scipy.spatial.distance import cdist
+
+# ================= 配置区域 =================
+BASE_DIR = Path("E:/PhD/abroad/Geneformer")
+MODEL_PATH = BASE_DIR / "Geneformer-V2-104M"
+# 请确保这是您 tokenize 好的数据集路径
+DATASET_PATH = Path(r"C:\Users\LY\Desktop\Geneformer_Results\tokenized_dataset\LiverTox_V13.dataset")
+# 需要原始 Embedding CSV 来计算距离 (请确保 ID 对应)
+EMB_CSV_PATH = Path(r"C:\Users\LY\Desktop\Geneformer_Results\embeddings\LiverTox_V13.csv")
+OUTPUT_DIR = Path(r"C:\Users\LY\Desktop\Geneformer_FineTuned_Weighted")
+
+BATCH_SIZE = 4
+GRAD_ACCUM = 4
+MAX_LEN = 2048  # 与 Tokenization 时一致
+# ===========================================
+
+class WeightedTrainer(Trainer):
+    """
+    自定义 Trainer，重写 get_train_dataloader 以注入 WeightedRandomSampler
+    """
+    def __init__(self, *args, sample_weights=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.sample_weights = sample_weights
+
+    def get_train_dataloader(self):
+        if self.train_dataset is None:
+            raise ValueError("Trainer: training requires a train_dataset.")
+        
+        # 如果提供了权重，使用 WeightedRandomSampler
+        if self.sample_weights is not None:
+            # 权重必须与 train_dataset 长度一致
+            # 注意：Trainer 内部可能会对 dataset 进行 Sharding (DDP)，这里简化处理单卡情况
+            sampler = WeightedRandomSampler(
+                weights=self.sample_weights,
+                num_samples=len(self.sample_weights),
+                replacement=True
+            )
+            return DataLoader(
+                self.train_dataset,
+                batch_size=self.args.train_batch_size,
+                sampler=sampler,
+                collate_fn=self.data_collator,
+                drop_last=self.args.dataloader_drop_last,
+                num_workers=self.args.dataloader_num_workers,
+                pin_memory=self.args.dataloader_pin_memory,
+            )
+        else:
+            return super().get_train_dataloader()
+
+# --- 核心修复：自定义数据整理器 ---
+def custom_data_collator(features):
+    batch = {}
+    input_ids = [torch.tensor(f["input_ids"]) for f in features]
+    padded_input_ids = torch.nn.utils.rnn.pad_sequence(input_ids, batch_first=True, padding_value=0)
+
+    if padded_input_ids.shape[1] < MAX_LEN:
+        pad_size = MAX_LEN - padded_input_ids.shape[1]
+        padding = torch.zeros((padded_input_ids.shape[0], pad_size), dtype=torch.long)
+        padded_input_ids = torch.cat([padded_input_ids, padding], dim=1)
+    elif padded_input_ids.shape[1] > MAX_LEN:
+        padded_input_ids = padded_input_ids[:, :MAX_LEN]
+
+    batch["input_ids"] = padded_input_ids
+    batch["attention_mask"] = (padded_input_ids != 0).long()
+    batch["labels"] = torch.tensor([f["label"] for f in features], dtype=torch.long)
+    return batch
+
+def compute_metrics(eval_pred):
+    logits, labels = eval_pred
+    predictions = np.argmax(logits, axis=-1)
+    probs = torch.nn.functional.softmax(torch.tensor(logits), dim=-1).numpy()[:, 1]
+    
+    # 防止 AUC 报错 (如果只有一个类别)
+    if len(np.unique(labels)) < 2:
+        return {"auc": 0.5, "accuracy": accuracy_score(labels, predictions)}
+
+    auc = roc_auc_score(labels, probs)
+    acc = accuracy_score(labels, predictions)
+    return {"auc": auc, "accuracy": acc}
+
+def calculate_sample_weights(dataset, emb_df):
+    """
+    计算采样权重：
+    1. Tier 1 (Hepatocytes) > Tier 2 (Cell Lines)
+    2. Label 1 (Toxic) > Label 0 (Control)
+    3. Label 1 内部：Distance to Control 越大，权重越高
+    """
+    print("⚖️ 正在计算动态采样权重...")
+    
+    # 将 dataset 元数据转为 DataFrame 方便操作
+    # 假设 dataset 有 implicit index，与 emb_df 的顺序需要严格对齐！
+    # 如果不对齐，需要通过 sample_id join
+    # 这里假设是顺序一致的（通常如果都是从同一个来源生成的）
+    
+    # 提取 Dataset 中的元数据
+    ds_df = dataset.to_pandas()
+    # 确保 columns 存在
+    cols_to_keep = ['label', 'tier', 'chemical', 'source_file']
+    # 如果 dataset 里没有 tier/source_file，需要从 emb_df 映射
+    # 为了保险，我们直接用 emb_df (前提：Dataset 是由 emb_df 对应的样本生成的)
+    
+    # 权重初始化
+    weights = np.ones(len(ds_df))
+    
+    # 加载 Embedding 计算距离
+    # 注意：这里需要十分小心 Dataset 和 CSV 的行对应关系
+    # 如果无法保证，建议在 Tokenization 阶段就把 Embedding 距离算好写进 Dataset
+    # 这里演示逻辑，假设顺序一致
+    
+    # 1. 基础权重 (Tier & Label)
+    if 'tier' in ds_df.columns:
+        weights[ds_df['tier'] == 1] *= 2.0  # Tier 1 权重翻倍
+    
+    # 2. 距离加权 (仅针对 Label 1)
+    # 利用 emb_df 计算
+    if len(emb_df) != len(ds_df):
+        print(f"⚠️ 警告: Dataset ({len(ds_df)}) 与 CSV ({len(emb_df)}) 样本数不一致！无法精确计算距离权重，回退到基础权重。")
+        return weights
+
+    # 计算距离
+    # 同样按 batch (source_file) 分组
+    emb_feat_cols = [c for c in emb_df.columns if c.startswith('gene_') or c.isdigit() or c.startswith('dim')] # 假设特征列
+    # 如果找不到特征列，尝试排除元数据列
+    meta_cols = ['label', 'tier', 'chemical', 'dose', 'time', 'source_file', 'length', 'n_counts', 'input_ids', 'attention_mask']
+    emb_feat_cols = [c for c in emb_df.columns if c not in meta_cols]
+    
+    grouped = emb_df.groupby('source_file')
+    distance_weights = np.ones(len(emb_df))
+    
+    for name, group in grouped:
+        ctrl_group = group[group['label'] == 0]
+        if ctrl_group.empty: continue
+        
+        ctrl_centroid = ctrl_group[emb_feat_cols].mean().values.reshape(1, -1)
+        # 计算该组所有样本的距离
+        dists = cdist(group[emb_feat_cols].values, ctrl_centroid, metric='euclidean').flatten()
+        
+        # 归一化距离到 0.5 ~ 2.0 之间 (避免权重过大或过小)
+        # 简单的线性映射： w = 1 + (dist / max_dist)
+        if dists.max() > 0:
+            norm_dists = dists / dists.max()
+            # 策略：Label=1 的样本，权重 = 1 + norm_dist (1.0~2.0)
+            # 也就是：距离越远，权重越高
+            # Label=0 的样本，权重保持 1.0
+            
+            # 获取 group 内部的 indices
+            indices = group.index
+            # 找出 Label=1 的
+            is_toxic = group['label'] == 1
+            
+            # 赋值
+            # 注意：distance_weights 的索引是针对全图的
+            # 既然 group 是切片，dists 顺序对应 group.index
+            
+            # 对于 Toxic：权重 = 1 + (距离 * 强度系数)
+            # 距离大 -> 权重 2.0；距离小 -> 权重 1.0 (接近 Control)
+            # 这样 '静默样本' (距离小) 权重就是 1.0 (普通)
+            # 而 '显著样本' (距离大) 权重是 2.0 (被强调)
+            # 这与 User 要求的 "距离越大的样本，采样权重越大" 一致
+            
+            # 也可以反过来：静默样本降权到 0.1
+            # 用户原话："距离越大的样本...采样权重越大" -> 同样意味着距离小的权重小
+            # 我们设定：w = 0.5 + 1.5 * sigmoid(dist) ? 
+            # 简单点：w = 0.2 + 1.8 * (dist / max_dist)  (范围 0.2 ~ 2.0)
+            
+            group_weights = 0.2 + 1.8 * norm_dists
+            
+            # 只更新 Label=1 的
+            toxic_indices = group[is_toxic].index
+            # group_weights 对应的下标是 0..N，需要布尔索引
+            distance_weights[toxic_indices] = group_weights[is_toxic]
+            
+    # 合并权重
+    final_weights = weights * distance_weights
+    return final_weights
+
+def main():
+    if not OUTPUT_DIR.exists():
+        OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+    print("🚀 启动 Geneformer LoRA 微调 (Weighted Sampling 版)...")
+
+    # 1. 加载数据集
+    full_dataset = load_from_disk(str(DATASET_PATH))
+    df_meta = full_dataset.to_pandas()
+    groups = df_meta['chemical'].values
+    labels = df_meta['label'].values
+    
+    # 加载 Embedding CSV 用于计算距离
+    if EMB_CSV_PATH.exists():
+        emb_df = pd.read_csv(EMB_CSV_PATH)
+    else:
+        print("❌ 未找到 Embedding CSV，无法计算距离权重！将只使用基础权重。")
+        emb_df = pd.DataFrame() # 空
+
+    # 2. LODO 划分 (第 1 折)
+    cv = StratifiedGroupKFold(n_splits=5, shuffle=True, random_state=42)
+    # Hack: 此时我们还需要 Training Set 的 indices 来计算权重
+    train_idx, val_idx = next(cv.split(np.zeros(len(labels)), labels, groups))
+    
+    train_ds = full_dataset.select(train_idx)
+    val_ds = full_dataset.select(val_idx)
+    
+    # 3. 计算训练集权重
+    # 注意：需要切分对应的 emb_df
+    if not emb_df.empty:
+        train_emb_df = emb_df.iloc[train_idx].reset_index(drop=True)
+        # train_ds 已经成了新对象，indices 从 0 开始，正好对应 train_emb_df
+        sample_weights = calculate_sample_weights(train_ds, train_emb_df)
+        sample_weights = torch.tensor(sample_weights, dtype=torch.double)
+    else:
+        sample_weights = None
+
+    print(f"📊 训练集大小: {len(train_ds)}")
+    if sample_weights is not None:
+        print(f"⚖️ 权重统计: Min={sample_weights.min():.4f}, Max={sample_weights.max():.4f}, Mean={sample_weights.mean():.4f}")
+
+    # 4. 初始化模型
+    print("🧠 正在加载预训练权重...")
+    model = BertForSequenceClassification.from_pretrained(
+        MODEL_PATH,
+        num_labels=2,
+        pad_token_id=0
+    )
+
+    # 5. 配置 LoRA
+    lora_config = LoraConfig(
+        task_type=TaskType.SEQ_CLS,
+        r=8,
+        lora_alpha=16,
+        target_modules=["query", "value"],
+        lora_dropout=0.05,
+        bias="none",
+    )
+    model = get_peft_model(model, lora_config)
+
+    # 6. 训练参数
+    training_args = TrainingArguments(
+        output_dir=str(OUTPUT_DIR),
+        learning_rate=5e-5,
+        per_device_train_batch_size=BATCH_SIZE,
+        per_device_eval_batch_size=BATCH_SIZE,
+        num_train_epochs=3,
+        weight_decay=0.01,
+        eval_strategy="epoch",
+        save_strategy="epoch",
+        load_best_model_at_end=True,
+        metric_for_best_model="auc",
+        logging_steps=10,
+        gradient_accumulation_steps=GRAD_ACCUM,
+        fp16=True,
+        report_to="none",
+        remove_unused_columns=False,
+        dataloader_drop_last=False # 配合 Sampler
+    )
+
+    # 7. 启动自定义 Trainer
+    trainer = WeightedTrainer(
+        model=model,
+        args=training_args,
+        train_dataset=train_ds,
+        eval_dataset=val_ds,
+        data_collator=custom_data_collator,
+        compute_metrics=compute_metrics,
+        sample_weights=sample_weights # 传入权重
+    )
+
+    print("🔥 开始加权训练...")
+    trainer.train()
+
+    # 8. 保存
+    model.save_pretrained(OUTPUT_DIR / "final_weighted_lora")
+    print(f"✅ 微调完成！最佳模型已保存。")
+
+if __name__ == "__main__":
+    main()
